@@ -63,7 +63,6 @@ impl TrendStateMachine {
                 Ok(asymm) = self.asymmetry_rx.recv() => {
                     self.last_asymmetry = Some(asymm.clone());
                     self.last_price = asymm.mid_price;
-                    log::info!("Book asymmetry updated: ratio={:.2}, dir={:?}", asymm.ratio, asymm.direction);
                 }
                 Ok(vel) = self.velocity_rx.recv() => {
                     self.last_velocity = Some(vel);
@@ -110,7 +109,7 @@ impl TrendStateMachine {
         let has_long_book = asymm_dir == Some(TrendDirection::Long);
         let has_long_vel = vel_dir == Some(TrendDirection::Long);
         let has_long_liq = skew_dir == Some(TrendDirection::Long);
-        
+
         let has_short_cd = cd_dir == Some(TrendDirection::Short);
         let has_short_book = asymm_dir == Some(TrendDirection::Short);
         let has_short_vel = vel_dir == Some(TrendDirection::Short);
@@ -124,7 +123,9 @@ impl TrendStateMachine {
         let book_balanced = asymm_dir.is_none();
 
         if !self.is_warmed_up() {
-            let remaining = self.warmup_duration_secs - (chrono::Utc::now() - self.warmup_start_time.unwrap_or(chrono::Utc::now())).num_seconds();
+            let remaining = self.warmup_duration_secs
+                - (chrono::Utc::now() - self.warmup_start_time.unwrap_or(chrono::Utc::now()))
+                    .num_seconds();
             log::debug!("Warming up... {}s remaining", remaining.max(0));
             if cd_flat && book_balanced {
                 return Some(TrendState::Neutral);
@@ -133,21 +134,41 @@ impl TrendStateMachine {
         }
 
         if has_long_cd && has_long_book && has_long_confirm {
-            log::debug!("State: TrendingLong - cd={:?} book={:?} vel={:?} liq={:?}", cd_dir, asymm_dir, vel_dir, skew_dir);
+            log::debug!(
+                "State: TrendingLong - cd={:?} book={:?} vel={:?} liq={:?}",
+                cd_dir,
+                asymm_dir,
+                vel_dir,
+                skew_dir
+            );
             return Some(TrendState::TrendingLong);
         }
         if has_short_cd && has_short_book && has_short_confirm {
-            log::debug!("State: TrendingShort - cd={:?} book={:?} vel={:?} liq={:?}", cd_dir, asymm_dir, vel_dir, skew_dir);
+            log::debug!(
+                "State: TrendingShort - cd={:?} book={:?} vel={:?} liq={:?}",
+                cd_dir,
+                asymm_dir,
+                vel_dir,
+                skew_dir
+            );
             return Some(TrendState::TrendingShort);
         }
 
         if !has_cd && asymm_dir.is_some() && (has_long_confirm || has_short_confirm) {
             if has_long_book && has_long_confirm {
-                log::debug!("State: TrendingLong (CD fallback) - book={:?} vel={:?}", asymm_dir, vel_dir);
+                log::debug!(
+                    "State: TrendingLong (CD fallback) - book={:?} vel={:?}",
+                    asymm_dir,
+                    vel_dir
+                );
                 return Some(TrendState::TrendingLong);
             }
             if has_short_book && has_short_confirm {
-                log::debug!("State: TrendingShort (CD fallback) - book={:?} vel={:?}", asymm_dir, vel_dir);
+                log::debug!(
+                    "State: TrendingShort (CD fallback) - book={:?} vel={:?}",
+                    asymm_dir,
+                    vel_dir
+                );
                 return Some(TrendState::TrendingShort);
             }
         }
@@ -174,10 +195,26 @@ impl TrendStateMachine {
     }
 
     pub fn get_signal_summary(&self) -> String {
-        let cd = self.last_cd.as_ref().map(|c| format!("CD(slope={:.3}, dir={:?})", c.slope, c.direction)).unwrap_or_else(|| "CD(none)".to_string());
-        let book = self.last_asymmetry.as_ref().map(|b| format!("Book(ratio={:.2}, dir={:?})", b.ratio, b.direction)).unwrap_or_else(|| "Book(none)".to_string());
-        let vel = self.last_velocity.as_ref().map(|v| format!("Vel(count={}, dir={:?})", v.burst_count, v.direction)).unwrap_or_else(|| "Vel(none)".to_string());
-        let liq = self.last_skew.as_ref().map(|l| format!("Liq(ratio={:.2}, dir={:?})", l.ratio, l.direction)).unwrap_or_else(|| "Liq(none)".to_string());
+        let cd = self
+            .last_cd
+            .as_ref()
+            .map(|c| format!("CD(slope={:.3}, dir={:?})", c.slope, c.direction))
+            .unwrap_or_else(|| "CD(none)".to_string());
+        let book = self
+            .last_asymmetry
+            .as_ref()
+            .map(|b| format!("Book(ratio={:.2}, dir={:?})", b.ratio, b.direction))
+            .unwrap_or_else(|| "Book(none)".to_string());
+        let vel = self
+            .last_velocity
+            .as_ref()
+            .map(|v| format!("Vel(count={}, dir={:?})", v.burst_count, v.direction))
+            .unwrap_or_else(|| "Vel(none)".to_string());
+        let liq = self
+            .last_skew
+            .as_ref()
+            .map(|l| format!("Liq(ratio={:.2}, dir={:?})", l.ratio, l.direction))
+            .unwrap_or_else(|| "Liq(none)".to_string());
         format!("{} | {} | {} | {}", cd, book, vel, liq)
     }
 }

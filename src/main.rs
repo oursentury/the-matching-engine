@@ -14,7 +14,7 @@ mod exit;
 mod demo_trading;
 
 use config::Config;
-use signals::{TrendState, TradeEvent, BookSnapshot, ExitSignal, TrendDirection};
+use signals::{TrendState, TradeEvent, BookSnapshot, ExitSignal, TrendDirection, BookAsymmetrySignal};
 use websocket::WebSocketManager;
 
 #[tokio::main]
@@ -54,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state_rx_main = state_rx.resubscribe();
     let state_rx_exit = state_rx.resubscribe();
     let state_rx_entry = state_rx.resubscribe();
-    let (signal_summary_tx, mut signal_summary_rx) = broadcast::channel::<String>(1);
+    let (signal_summary_tx, mut signal_summary_rx) = broadcast::channel::<String>(1000);
     
     let (entry_tx, entry_rx) = broadcast::channel(100);
     let entry_rx_pe = entry_rx.resubscribe();
@@ -170,7 +170,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut exit_rx = exit_rx_main;
     let mut shutdown_flag = false;
     let mut last_summary = "waiting for signals...".to_string();
-    let mut summary_count = 0u64;
 
     loop {
         tokio::select! {
@@ -189,12 +188,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 log::info!("EXIT: pnl: {:.2}, reason: {:?}", exit_signal.pnl, exit_signal.reason);
             }
             Ok(summary) = signal_summary_rx.recv() => {
-                summary_count += 1;
                 last_summary = summary;
-                log::info!("[Summary #{}] Heartbeat - state: {:?} | {}", summary_count, current_state, last_summary);
-            }
-            _ = tokio::time::sleep(tokio::time::Duration::from_secs(60)) => {
-                log::info!("[Heartbeat #{}] state: {:?} | {}", summary_count, current_state, last_summary);
+                log::info!("Heartbeat - state: {:?} | {}", current_state, last_summary);
             }
         }
     }
