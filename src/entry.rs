@@ -209,16 +209,54 @@ impl EntryDetector {
                             if self.current_position == Some(TrendDirection::Long) {
                                 log::info!("EntryDetector: Long position already open, skipping");
                             } else if self.entry_sent_for_state != Some(TrendState::TrendingLong) {
-                                log::info!("EntryDetector: TRENDING LONG - starting pullback tracking...");
-                                self.pullback_tracker.start_trend(TrendDirection::Long);
+                                if self.config.use_pullback_exhaustion {
+                                    log::info!("EntryDetector: TRENDING LONG - starting pullback tracking...");
+                                    self.pullback_tracker.start_trend(TrendDirection::Long);
+                                } else {
+                                    log::info!("EntryDetector: TRENDING LONG - sending immediate entry (pullback disabled)");
+                                    let signal = EntrySignal {
+                                        timestamp: Utc::now(),
+                                        direction: TrendDirection::Long,
+                                        confidence: 0.8,
+                                        entry_price: self.current_price,
+                                        signals: CompositeSignal {
+                                            timestamp: Utc::now(),
+                                            cd: None,
+                                            book_asymmetry: None,
+                                            taker_velocity: None,
+                                            liquidation_skew: None,
+                                        },
+                                    };
+                                    self.entry_sent_for_state = Some(TrendState::TrendingLong);
+                                    let _ = self.entry_tx.send(signal);
+                                }
                             }
                         }
                         TrendState::TrendingShort => {
                             if self.current_position == Some(TrendDirection::Short) {
                                 log::info!("EntryDetector: Short position already open, skipping");
                             } else if self.entry_sent_for_state != Some(TrendState::TrendingShort) {
-                                log::info!("EntryDetector: TRENDING SHORT - starting pullback tracking...");
-                                self.pullback_tracker.start_trend(TrendDirection::Short);
+                                if self.config.use_pullback_exhaustion {
+                                    log::info!("EntryDetector: TRENDING SHORT - starting pullback tracking...");
+                                    self.pullback_tracker.start_trend(TrendDirection::Short);
+                                } else {
+                                    log::info!("EntryDetector: TRENDING SHORT - sending immediate entry (pullback disabled)");
+                                    let signal = EntrySignal {
+                                        timestamp: Utc::now(),
+                                        direction: TrendDirection::Short,
+                                        confidence: 0.8,
+                                        entry_price: self.current_price,
+                                        signals: CompositeSignal {
+                                            timestamp: Utc::now(),
+                                            cd: None,
+                                            book_asymmetry: None,
+                                            taker_velocity: None,
+                                            liquidation_skew: None,
+                                        },
+                                    };
+                                    self.entry_sent_for_state = Some(TrendState::TrendingShort);
+                                    let _ = self.entry_tx.send(signal);
+                                }
                             }
                         }
                         TrendState::Neutral => {

@@ -271,10 +271,24 @@ impl DemoTradingClient {
         self.live_position.try_lock().ok().and_then(|pos| pos.clone())
     }
 
-    pub async fn place_order(&self, order: OrderRequest, _sl_entry_price: Option<f64>) -> Result<OrderResponse, String> {
+    pub async fn place_order(&self, order: OrderRequest, sl_entry_price: Option<f64>) -> Result<OrderResponse, String> {
         let timestamp = Utc::now().timestamp_millis().to_string();
         let method = "POST";
         let path = "/v5/order/create";
+        
+        let (stop_loss_price, trigger_dir) = if let Some(entry_price) = sl_entry_price {
+            let sl_price = if order.side == "Buy" {
+                entry_price * (1.0 - self.sl_pct)
+            } else {
+                entry_price * (1.0 + self.sl_pct)
+            };
+            let trigger_dir = if order.side == "Buy" { 2 } else { 1 };
+            (Some(sl_price), Some(trigger_dir))
+        } else {
+            (None, None)
+        };
+        
+        log::info!("Placing order with SL: entry={:?}, stop_loss={:?}", sl_entry_price, stop_loss_price);
         
         let request_body = BybitRequest {
             category: "linear".to_string(),
@@ -285,8 +299,8 @@ impl DemoTradingClient {
             price: order.price.map(|p| p.to_string()),
             time_in_force: if order.order_type == "Market" { None } else { Some("GTC".to_string()) },
             order_link_id: Some(format!("tide-{}-{}", Utc::now().timestamp_millis(), order.side.to_lowercase())),
-            stop_loss: None,
-            trigger_direction: None,
+            stop_loss: stop_loss_price.map(|p| p.to_string()),
+            trigger_direction: trigger_dir,
         };
         
         let body_json = serde_json::to_string(&request_body)

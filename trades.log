@@ -45,3 +45,4 @@ timestamp,event,direction,price,size,notional,pnl,fee,duration_secs,reason
 2026-04-11 19:54:48,CLOSE,Long,0.000000,10097,0.00,0.00,0.0000,2099,reversal
 2026-04-11 19:55:32,OPEN,Short,0.005013,9974,50.00,0.00,0.0000,0,demo
 2026-04-11 20:00:41,CLOSE,Short,0.000000,9974,0.00,0.00,0.0000,309,reversal
+2026-04-11 20:14:34,OPEN,Long,0.004736,10557,50.00,0.00,0.0000,0,demo

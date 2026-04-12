@@ -24,6 +24,7 @@ pub struct Config {
     pub taker_fee: f64,
     pub min_order_qty: f64,
     pub qty_step: f64,
+    pub use_pullback_exhaustion: bool,
 }
 
 impl Default for Config {
@@ -51,6 +52,7 @@ impl Default for Config {
             taker_fee: 0.0006,
             min_order_qty: 1.0,
             qty_step: 1.0,
+            use_pullback_exhaustion: false,
         }
     }
 }
