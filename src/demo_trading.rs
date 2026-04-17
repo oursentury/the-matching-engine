@@ -931,7 +931,14 @@ impl DemoTradingExecutor {
                         }
                         
                         log::info!("Opposing position ({}), closing first", format!("{:?}", pos_dir));
-                        let _ = self.client.close_position_market(&self.config.symbol).await;
+                        match self.client.close_position_market(&self.config.symbol).await {
+                            Ok((pnl, fee)) => {
+                                log::info!("Closed opposing position - PnL: {:.2}", pnl);
+                            }
+                            Err(e) => {
+                                log::warn!("Failed to close opposing position: {}, proceeding anyway", e);
+                            }
+                        }
                         let _ = self.position_tx.send(None);
                     }
                     
@@ -967,6 +974,8 @@ impl DemoTradingExecutor {
                                 side, response.quantity, self.config.symbol);
                             self.log_trade("OPEN", &entry_signal.direction, entry_signal.entry_price, 
                                 response.quantity, actual_notional, 0.0, 0.0, 0, "demo");
+                            
+                            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
                             let _ = self.position_tx.send(Some(entry_signal.direction.clone()));
                         }
                         Err(e) => {
@@ -1019,6 +1028,8 @@ impl DemoTradingExecutor {
                                     
                                     self.log_trade("CLOSE", &pos_dir, pos.current_price, pos.size, 
                                         notional, pnl, fee, (chrono::Utc::now().timestamp_millis() - pos.open_time) / 1000, "reversal");
+                                    
+                                    let _ = self.position_tx.send(None);
                                 }
                                 Err(e) => {
                                     log::error!("Failed to close position: {}", e);

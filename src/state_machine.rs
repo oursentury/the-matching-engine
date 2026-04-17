@@ -1,4 +1,5 @@
 use chrono::{DateTime, Timelike, Utc};
+use std::collections::VecDeque;
 use tokio::sync::broadcast;
 
 use crate::config::Config;
@@ -21,6 +22,7 @@ pub struct TrendStateMachine {
     last_velocity: Option<TakerVelocitySignal>,
     last_skew: Option<LiquidationSkewSignal>,
     last_price: Option<f64>,
+    price_history: VecDeque<(DateTime<Utc>, f64)>,
     warmup_start_time: Option<DateTime<Utc>>,
     warmup_duration_secs: i64,
 }
@@ -49,6 +51,7 @@ impl TrendStateMachine {
             last_velocity: None,
             last_skew: None,
             last_price: None,
+            price_history: VecDeque::new(),
             warmup_start_time: Some(chrono::Utc::now()),
             warmup_duration_secs: 120,
         }
@@ -62,7 +65,11 @@ impl TrendStateMachine {
                 }
                 Ok(asymm) = self.asymmetry_rx.recv() => {
                     self.last_asymmetry = Some(asymm.clone());
-                    self.last_price = asymm.mid_price;
+                    if let Some(price) = asymm.mid_price {
+                        self.last_price = Some(price);
+                        self.price_history.push_back((asymm.timestamp, price));
+                    }
+                    self.purge_old_prices();
                 }
                 Ok(vel) = self.velocity_rx.recv() => {
                     self.last_velocity = Some(vel);
@@ -99,6 +106,13 @@ impl TrendStateMachine {
         false
     }
 
+    fn purge_old_prices(&mut self) {
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(self.config.price_trend_window_secs as i64);
+        while self.price_history.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
+            self.price_history.pop_front();
+        }
+    }
+
     fn compute_state(&self) -> Option<TrendState> {
         let cd_dir = self.last_cd.as_ref().and_then(|cd| cd.direction);
         let asymm_dir = self.last_asymmetry.as_ref().and_then(|a| a.direction);
@@ -122,6 +136,19 @@ impl TrendStateMachine {
         let cd_flat = cd_dir.is_none();
         let book_balanced = asymm_dir.is_none();
 
+        let mut price_trend_ok_long = false;
+        let mut price_trend_ok_short = false;
+        let mut diff_bps = 0.0;
+
+        if let (Some(&(_, oldest_price)), Some(&(_, current_price))) = (self.price_history.front(), self.price_history.back()) {
+            diff_bps = ((current_price - oldest_price) / oldest_price) * 10000.0;
+            if diff_bps >= self.config.min_price_trend_bps {
+                price_trend_ok_long = true;
+            } else if diff_bps <= -self.config.min_price_trend_bps {
+                price_trend_ok_short = true;
+            }
+        }
+
         if !self.is_warmed_up() {
             let remaining = self.warmup_duration_secs
                 - (chrono::Utc::now() - self.warmup_start_time.unwrap_or(chrono::Utc::now()))
@@ -133,41 +160,45 @@ impl TrendStateMachine {
             return None;
         }
 
-        if has_long_cd && has_long_book && has_long_confirm {
+        if has_long_cd && has_long_book && has_long_confirm && price_trend_ok_long {
             log::debug!(
-                "State: TrendingLong - cd={:?} book={:?} vel={:?} liq={:?}",
+                "State: TrendingLong - cd={:?} book={:?} vel={:?} liq={:?} price_trend_bps={:.2}",
                 cd_dir,
                 asymm_dir,
                 vel_dir,
-                skew_dir
+                skew_dir,
+                diff_bps
             );
             return Some(TrendState::TrendingLong);
         }
-        if has_short_cd && has_short_book && has_short_confirm {
+        if has_short_cd && has_short_book && has_short_confirm && price_trend_ok_short {
             log::debug!(
-                "State: TrendingShort - cd={:?} book={:?} vel={:?} liq={:?}",
+                "State: TrendingShort - cd={:?} book={:?} vel={:?} liq={:?} price_trend_bps={:.2}",
                 cd_dir,
                 asymm_dir,
                 vel_dir,
-                skew_dir
+                skew_dir,
+                diff_bps
             );
             return Some(TrendState::TrendingShort);
         }
 
         if !has_cd && asymm_dir.is_some() && (has_long_confirm || has_short_confirm) {
-            if has_long_book && has_long_confirm {
+            if has_long_book && has_long_confirm && price_trend_ok_long {
                 log::debug!(
-                    "State: TrendingLong (CD fallback) - book={:?} vel={:?}",
+                    "State: TrendingLong (CD fallback) - book={:?} vel={:?} price_trend_bps={:.2}",
                     asymm_dir,
-                    vel_dir
+                    vel_dir,
+                    diff_bps
                 );
                 return Some(TrendState::TrendingLong);
             }
-            if has_short_book && has_short_confirm {
+            if has_short_book && has_short_confirm && price_trend_ok_short {
                 log::debug!(
-                    "State: TrendingShort (CD fallback) - book={:?} vel={:?}",
+                    "State: TrendingShort (CD fallback) - book={:?} vel={:?} price_trend_bps={:.2}",
                     asymm_dir,
-                    vel_dir
+                    vel_dir,
+                    diff_bps
                 );
                 return Some(TrendState::TrendingShort);
             }

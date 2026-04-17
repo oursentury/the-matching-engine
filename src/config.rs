@@ -25,6 +25,8 @@ pub struct Config {
     pub min_order_qty: f64,
     pub qty_step: f64,
     pub use_pullback_exhaustion: bool,
+    pub price_trend_window_secs: u64,
+    pub min_price_trend_bps: f64,
 }
 
 impl Default for Config {
@@ -33,18 +35,18 @@ impl Default for Config {
             symbol: "TACUSDT".to_string(),
             ws_endpoint: "wss://stream.bybit.com/v5/public/linear".to_string(),
             cd_window_secs: 900,
-            velocity_window_secs: 20,
-            liquidation_window_secs: 600,
-            cd_slope_threshold: 0.1,
-            asymmetry_threshold: 0.9,
-            velocity_burst_threshold: 3.0,
-            velocity_cluster_count: 2,
-            liquidation_ratio_threshold: 3.0,
+            velocity_window_secs: 900,
+            liquidation_window_secs: 80,
+            cd_slope_threshold: 500.0,
+            asymmetry_threshold: 2.0,
+            velocity_burst_threshold: 5.0,
+            velocity_cluster_count: 3,
+            liquidation_ratio_threshold: 5.0,
             tick_size: 0.000001,
             tick_value_usd: 0.000001,
-            risk_percentage: 0.02,
+            risk_percentage: 0.03,
             hard_stop_ticks: 50,
-            stop_loss_pct: 0.01,
+            stop_loss_pct: 0.005,
             initial_balance: 10000.0,
             demo_api_key: Some("xT114docPHM09sqwCT".to_string()),
             demo_secret_key: Some("SYqjmtPVXMiIvliNmnd7WJmhfkGBFLz93rGE".to_string()),
@@ -53,6 +55,8 @@ impl Default for Config {
             min_order_qty: 1.0,
             qty_step: 1.0,
             use_pullback_exhaustion: false,
+            price_trend_window_secs: 300,
+            min_price_trend_bps: 5.0,
         }
     }
 }
