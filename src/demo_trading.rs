@@ -854,15 +854,17 @@ impl DemoTradingExecutor {
                                     
                                     if size > 0.0 {
                                         let side = pos.get("side").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                        let entry_price: f64 = pos.get("entryPrice").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                                        let unrealized_pnl: f64 = pos.get("unrealizedPnl").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                                        let entry_price: f64 = pos.get("avgPrice").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                                        let unrealized_pnl: f64 = pos.get("unrealisedPnl").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                                        let current_price: f64 = pos.get("markPrice").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(entry_price);
+                                        let break_even: f64 = pos.get("breakEvenPrice").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
                                         
                                         return Ok(Some(LivePosition {
                                             order_id: pos.get("orderId").and_then(|v| v.as_str()).unwrap_or("unknown").to_string(),
                                             side,
                                             size,
                                             entry_price,
-                                            current_price: entry_price,
+                                            current_price,
                                             unrealized_pnl,
                                             open_time: Utc::now().timestamp_millis(),
                                         }));
@@ -976,6 +978,10 @@ impl DemoTradingExecutor {
                                 response.quantity, actual_notional, 0.0, 0.0, 0, "demo");
                             
                             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                            if let Some(pos) = self.client.get_live_position().await {
+                                log::info!("Position opened: {} {} @ entry {:.6}, unrealized PnL: {:.4}",
+                                    pos.side, pos.size, pos.entry_price, pos.unrealized_pnl);
+                            }
                             let _ = self.position_tx.send(Some(entry_signal.direction.clone()));
                         }
                         Err(e) => {
@@ -986,7 +992,7 @@ impl DemoTradingExecutor {
                 Ok(transition) = self.state_rx.recv() => {
                     let current_price = transition.current_price.unwrap_or(0.0);
                     
-                    let should_exit = match self.client.get_live_position().await {
+                    let (should_exit, exit_reason) = match self.client.get_live_position().await {
                         Some(pos) => {
                             let pos_dir = match pos.side.as_str() {
                                 "Buy" => crate::signals::TrendDirection::Long,
@@ -994,31 +1000,48 @@ impl DemoTradingExecutor {
                                 _ => continue,
                             };
                             let new_state = transition.to_state;
-                            match (pos_dir, new_state) {
-                                (crate::signals::TrendDirection::Long, crate::signals::TrendState::TrendingShort) => true,
-                                (crate::signals::TrendDirection::Short, crate::signals::TrendState::TrendingLong) => true,
-                                _ => false,
+                            
+                            let trailing_stop_triggered = pos.unrealized_pnl > 0.0 
+                                && (pos.unrealized_pnl / (pos.size * pos.entry_price)) >= self.config.trailing_stop_pct;
+                            
+                            log::debug!("Position PnL check: unrealized={:.4}, threshold={:.4}, triggered={}",
+                                pos.unrealized_pnl, self.config.trailing_stop_pct, trailing_stop_triggered);
+                            
+                            if trailing_stop_triggered {
+                                (true, crate::signals::ExitReason::TrendReversal)
+                            } else {
+                                let rev = match (pos_dir, new_state) {
+                                    (crate::signals::TrendDirection::Long, crate::signals::TrendState::TrendingShort) => true,
+                                    (crate::signals::TrendDirection::Short, crate::signals::TrendState::TrendingLong) => true,
+                                    _ => false,
+                                };
+                                (rev, crate::signals::ExitReason::TrendReversal)
                             }
                         }
-                        None => false,
+                        None => (false, crate::signals::ExitReason::TrendReversal),
                     };
 
                     if should_exit {
-                        let reason = crate::signals::ExitReason::TrendReversal;
-                        
                         if let Some(pos) = self.client.get_live_position().await {
+                            log::info!("Position before close: {} {} @ entry {:.6}, current {:.6}, unrealized PnL: {:.4}",
+                                pos.side, pos.size, pos.entry_price, pos.current_price, pos.unrealized_pnl);
                             let pos_dir = match pos.side.as_str() {
                                 "Buy" => crate::signals::TrendDirection::Long,
                                 "Sell" => crate::signals::TrendDirection::Short,
                                 _ => crate::signals::TrendDirection::Long,
                             };
                             let notional = pos.size * pos.current_price;
+                            let reason_str = if pos.unrealized_pnl > 0.0 && (pos.unrealized_pnl / (pos.size * pos.entry_price)) >= self.config.trailing_stop_pct {
+                                "trailing_stop"
+                            } else {
+                                "reversal"
+                            };
                             
                             match self.client.close_position_market(&self.config.symbol).await {
                                 Ok((pnl, fee)) => {
                                     let exit_signal = crate::signals::ExitSignal {
                                         pnl,
-                                        reason: reason.clone(),
+                                        reason: exit_reason,
                                         timestamp: chrono::Utc::now(),
                                         exit_price: pos.current_price,
                                         duration_secs: (chrono::Utc::now().timestamp_millis() - pos.open_time) / 1000,
@@ -1027,7 +1050,7 @@ impl DemoTradingExecutor {
                                     log::info!("POSITION CLOSED - PnL: {:.2}, Fee: {:.4}", pnl, fee);
                                     
                                     self.log_trade("CLOSE", &pos_dir, pos.current_price, pos.size, 
-                                        notional, pnl, fee, (chrono::Utc::now().timestamp_millis() - pos.open_time) / 1000, "reversal");
+                                        notional, pnl, fee, (chrono::Utc::now().timestamp_millis() - pos.open_time) / 1000, reason_str);
                                     
                                     let _ = self.position_tx.send(None);
                                 }

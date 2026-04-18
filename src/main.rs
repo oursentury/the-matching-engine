@@ -1,3 +1,4 @@
+use std::io::Write;
 use tokio::sync::broadcast;
 use tokio::signal;
 
@@ -170,6 +171,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut exit_rx = exit_rx_main;
     let mut shutdown_flag = false;
     let mut last_summary = "waiting for signals...".to_string();
+    let mut session_pnl: f64 = 0.0;
+    let mut session_trades: i32 = 0;
+    let mut session_wins: i32 = 0;
+    let mut start_time = std::time::SystemTime::now();
 
     loop {
         tokio::select! {
@@ -185,6 +190,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 current_state = transition.to_state;
             }
             Ok(exit_signal) = exit_rx.recv() => {
+                session_pnl += exit_signal.pnl;
+                session_trades += 1;
+                if exit_signal.pnl > 0.0 {
+                    session_wins += 1;
+                }
                 log::info!("EXIT: pnl: {:.2}, reason: {:?}", exit_signal.pnl, exit_signal.reason);
             }
             Ok(summary) = signal_summary_rx.recv() => {
@@ -192,6 +202,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 log::info!("Heartbeat - state: {:?} | {}", current_state, last_summary);
             }
         }
+    }
+
+    let duration = std::time::SystemTime::now().duration_since(start_time).unwrap_or_default();
+    let hours = duration.as_secs() / 3600;
+    let minutes = (duration.as_secs() % 3600) / 60;
+    let total_minutes = duration.as_secs() / 60;
+
+    let win_rate = if session_trades > 0 { (session_wins as f64 / session_trades as f64) * 100.0 } else { 0.0 };
+
+    log::info!("============================================================");
+    log::info!("              SESSION REPORT");
+    log::info!("============================================================");
+    log::info!("Duration: {}h {}m", hours, minutes);
+    log::info!("Total Trades: {}", session_trades);
+    log::info!("Win Rate: {:.1}%", win_rate);
+    log::info!("Total PnL: ${:.2}", session_pnl);
+    log::info!("============================================================");
+
+    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let report_line = format!("{},{},{},{},{},{:.1}%,{:.2}\n",
+        timestamp, total_minutes, session_trades, session_wins, session_trades - session_wins, win_rate, session_pnl);
+
+    let report_path = std::path::Path::new("session_reports.csv");
+    let write_header = !report_path.exists();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(report_path)
+    {
+        if write_header {
+            let _ = file.write_all(b"timestamp,minutes,trades,wins,losses,win_rate,pnl\n");
+        }
+        let _ = file.write_all(report_line.as_bytes());
+        log::info!("Session report saved to session_reports.csv");
     }
 
     log::info!("Shutdown complete");

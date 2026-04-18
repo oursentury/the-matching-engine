@@ -27,6 +27,7 @@ pub struct Config {
     pub use_pullback_exhaustion: bool,
     pub price_trend_window_secs: u64,
     pub min_price_trend_bps: f64,
+    pub trailing_stop_pct: f64,
 }
 
 impl Default for Config {
@@ -57,6 +58,7 @@ impl Default for Config {
             use_pullback_exhaustion: false,
             price_trend_window_secs: 300,
             min_price_trend_bps: 5.0,
+            trailing_stop_pct: 0.005,
         }
     }
 }
