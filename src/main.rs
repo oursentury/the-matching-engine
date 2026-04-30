@@ -15,7 +15,7 @@ mod exit;
 mod demo_trading;
 
 use config::Config;
-use signals::{TrendState, TradeEvent, BookSnapshot, ExitSignal, TrendDirection, BookAsymmetrySignal};
+use signals::{TrendState, TradeEvent, BookSnapshot, ExitSignal, TrendDirection, PriceTick};
 use websocket::WebSocketManager;
 
 #[tokio::main]
@@ -45,6 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (asymmetry_tx, asymmetry_rx) = broadcast::channel(1000);
     let asymmetry_rx_sm = asymmetry_rx.resubscribe();
     
+    let (price_tick_tx, price_tick_rx) = broadcast::channel::<PriceTick>(2000);
+    
     let (velocity_tx, velocity_rx) = broadcast::channel(1000);
     let velocity_rx_sm = velocity_rx.resubscribe();
     
@@ -58,14 +60,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (signal_summary_tx, mut signal_summary_rx) = broadcast::channel::<String>(1000);
     
     let (entry_tx, entry_rx) = broadcast::channel(100);
-    let entry_rx_pe = entry_rx.resubscribe();
+    let entry_rx_entry = entry_rx.resubscribe();
+    let entry_rx_em = entry_rx.resubscribe();
     
     let (exit_tx, exit_rx) = broadcast::channel::<ExitSignal>(100);
     let exit_rx_main = exit_rx.resubscribe();
 
     let (position_tx, position_rx) = broadcast::channel::<Option<TrendDirection>>(10);
     let position_rx_entry = position_rx.resubscribe();
-    let position_rx_demo = position_tx.subscribe();
 
     let config_ws = config.clone();
     tokio::spawn(async move {
@@ -91,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             config_bs,
             book_rx_scanner,
             asymmetry_tx,
+            price_tick_tx,
         );
         book_scanner.run().await;
     });
@@ -133,7 +136,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut current_state = TrendState::Neutral;
     let config_ed = config.clone();
     let entry_tx_for_detector = entry_tx.clone();
-    let entry_tx_for_demo = entry_tx.clone();
     tokio::spawn(async move {
         let mut entry_detector = entry::EntryDetector::new(
             config_ed,
@@ -147,26 +149,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         entry_detector.run().await;
     });
 
-    let config_em = config.clone();
     let exit_tx_em = exit_tx.clone();
     tokio::spawn(async move {
-        let mut exit_manager = exit::ExitManager::new(state_rx_exit, exit_tx_em);
+        let mut exit_manager = exit::ExitManager::new(state_rx_exit, entry_rx_em, exit_tx_em);
         exit_manager.run().await;
     });
 
     if let (Some(api_key), Some(secret_key)) = (config.demo_api_key.clone(), config.demo_secret_key.clone()) {
         let config_dt = config.clone();
-        let entry_rx_dt = entry_tx_for_demo.subscribe();
+        let entry_rx_dt = entry_tx.subscribe();
         let exit_tx_dt = exit_tx.clone();
         let state_rx_dt = state_rx_main.resubscribe();
+        let price_tick_rx_dt = price_tick_rx;
         tokio::spawn(async move {
             let client = demo_trading::create_demo_client(&api_key, &secret_key, config_dt.stop_loss_pct);
-            demo_trading::DemoTradingExecutor::new(config_dt, client, entry_rx_dt, exit_tx_dt, state_rx_dt, position_tx).run().await;
+            demo_trading::DemoTradingExecutor::new(config_dt, client, entry_rx_dt, exit_tx_dt, state_rx_dt, position_tx, price_tick_rx_dt).run().await;
         });
     } else {
         log::warn!("Demo API keys not configured - running in paper-only mode");
     }
 
+    let mut current_state = TrendState::Neutral;
     let mut state_rx = state_rx_main;
     let mut exit_rx = exit_rx_main;
     let mut shutdown_flag = false;
@@ -174,7 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut session_pnl: f64 = 0.0;
     let mut session_trades: i32 = 0;
     let mut session_wins: i32 = 0;
-    let mut start_time = std::time::SystemTime::now();
+    let start_time = std::time::SystemTime::now();
 
     loop {
         tokio::select! {

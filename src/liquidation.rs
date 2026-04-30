@@ -68,10 +68,12 @@ impl LiquidationProcessor {
             1.0
         };
 
+        // Many long liquidations (side=Buy) → longs getting wiped → price falling → bearish
+        // Many short liquidations (side=Sell) → shorts getting wiped → price rising → bullish
         let direction = if ratio > self.config.liquidation_ratio_threshold {
-            Some(TrendDirection::Long)
+            Some(TrendDirection::Short)  // high ratio = many longs liquidated = bearish
         } else if ratio < (1.0 / self.config.liquidation_ratio_threshold) {
-            Some(TrendDirection::Short)
+            Some(TrendDirection::Long)   // low ratio = many shorts liquidated = bullish
         } else {
             None
         };

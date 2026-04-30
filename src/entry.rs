@@ -19,6 +19,13 @@ pub struct EntryDetector {
     entry_sent_for_state: Option<TrendState>,
     current_position: Option<TrendDirection>,
     pullback_tracker: PullbackTracker,
+    /// Timestamp when the current state was entered
+    state_entered_at: Option<chrono::DateTime<Utc>>,
+    /// Timestamp of the last entry signal sent
+    last_entry_at: Option<chrono::DateTime<Utc>>,
+    /// Timestamp when each direction was last entered (for re-entry cooldown)
+    last_long_entry_at: Option<chrono::DateTime<Utc>>,
+    last_short_entry_at: Option<chrono::DateTime<Utc>>,
 }
 
 struct PullbackTracker {
@@ -156,7 +163,91 @@ impl EntryDetector {
             entry_sent_for_state: None,
             current_position: None,
             pullback_tracker: PullbackTracker::new(),
+            state_entered_at: None,
+            last_entry_at: None,
+            last_long_entry_at: None,
+            last_short_entry_at: None,
         }
+    }
+
+    /// Check if entry is allowed based on cooldown and stability requirements
+    fn can_enter(&self, direction: TrendDirection) -> (bool, &'static str) {
+        let now = Utc::now();
+
+        // Check if position already open in this direction
+        if self.current_position == Some(direction) {
+            return (false, "position already open");
+        }
+
+        // Check if already sent entry for current state
+        if self.entry_sent_for_state == Some(self.state) {
+            return (false, "entry already sent for this state");
+        }
+
+        // Check state stability requirement
+        if let Some(state_time) = self.state_entered_at {
+            let state_duration = (now - state_time).num_seconds();
+            if state_duration < self.config.min_state_stability_secs {
+                return (false, "state not stable yet");
+            }
+        } else {
+            return (false, "state entry time unknown");
+        }
+
+        // Check global entry cooldown
+        if let Some(last_entry) = self.last_entry_at {
+            let since_last = (now - last_entry).num_seconds();
+            if since_last < self.config.min_entry_cooldown_secs {
+                return (false, "global cooldown active");
+            }
+        }
+
+        // Check direction-specific re-entry cooldown
+        let last_dir_entry = match direction {
+            TrendDirection::Long => self.last_long_entry_at,
+            TrendDirection::Short => self.last_short_entry_at,
+        };
+        if let Some(last_dir) = last_dir_entry {
+            let since_last_dir = (now - last_dir).num_seconds();
+            if since_last_dir < self.config.min_reentry_cooldown_secs {
+                return (false, "direction re-entry cooldown active");
+            }
+        }
+
+        (true, "ok")
+    }
+
+    fn send_entry(&mut self, direction: TrendDirection, confidence: f64) {
+        let (allowed, reason) = self.can_enter(direction);
+        if !allowed {
+            log::info!("EntryDetector: entry blocked for {:?} - {}", direction, reason);
+            return;
+        }
+
+        log::info!("EntryDetector: SENDING ENTRY SIGNAL - {:?}", direction);
+        let now = Utc::now();
+        let signal = EntrySignal {
+            timestamp: now,
+            direction,
+            confidence,
+            entry_price: self.current_price,
+            signals: CompositeSignal {
+                timestamp: now,
+                cd: None,
+                book_asymmetry: None,
+                taker_velocity: None,
+                liquidation_skew: None,
+            },
+        };
+
+        self.entry_sent_for_state = Some(self.state);
+        self.last_entry_at = Some(now);
+        match direction {
+            TrendDirection::Long => self.last_long_entry_at = Some(now),
+            TrendDirection::Short => self.last_short_entry_at = Some(now),
+        }
+
+        let _ = self.entry_tx.send(signal);
     }
 
     pub async fn run(&mut self) {
@@ -171,92 +262,37 @@ impl EntryDetector {
                     self.pullback_tracker.process_trade(trade.timestamp, trade.side, trade.size);
 
                     if let Some(direction) = self.pullback_tracker.pending_entry.take() {
-                        if self.current_position == Some(direction) {
-                            log::info!("EntryDetector: position already {:?}, skipping", direction);
-                            continue;
-                        }
-                        if self.entry_sent_for_state == Some(self.state) {
-                            log::info!("EntryDetector: already sent entry for {:?}, skipping", self.state);
-                            continue;
-                        }
-
-                        log::info!("EntryDetector: SENDING ENTRY SIGNAL - {:?}", direction);
-                        let signal = EntrySignal {
-                            timestamp: Utc::now(),
-                            direction,
-                            confidence: 0.9,
-                            entry_price: self.current_price,
-                            signals: CompositeSignal {
-                                timestamp: Utc::now(),
-                                cd: None,
-                                book_asymmetry: None,
-                                taker_velocity: None,
-                                liquidation_skew: None,
-                            },
-                        };
-                        self.entry_sent_for_state = Some(self.state);
-                        let _ = self.entry_tx.send(signal);
+                        self.send_entry(direction, 0.9);
                     }
                 }
                 Ok(transition) = self.state_rx.recv() => {
                     let old_state = self.state;
                     self.state = transition.to_state;
 
-                    log::info!("EntryDetector: state changed from {:?} to {:?}", old_state, self.state);
+                    // Track when we entered this state
+                    if old_state != self.state {
+                        self.state_entered_at = Some(Utc::now());
+                        log::info!("EntryDetector: state changed from {:?} to {:?}, stability timer started", 
+                            old_state, self.state);
+                    }
 
                     match self.state {
                         TrendState::TrendingLong => {
-                            if self.current_position == Some(TrendDirection::Long) {
-                                log::info!("EntryDetector: Long position already open, skipping");
-                            } else if self.entry_sent_for_state != Some(TrendState::TrendingLong) {
-                                if self.config.use_pullback_exhaustion {
-                                    log::info!("EntryDetector: TRENDING LONG - starting pullback tracking...");
-                                    self.pullback_tracker.start_trend(TrendDirection::Long);
-                                } else {
-                                    log::info!("EntryDetector: TRENDING LONG - sending immediate entry (pullback disabled)");
-                                    let signal = EntrySignal {
-                                        timestamp: Utc::now(),
-                                        direction: TrendDirection::Long,
-                                        confidence: 0.8,
-                                        entry_price: self.current_price,
-                                        signals: CompositeSignal {
-                                            timestamp: Utc::now(),
-                                            cd: None,
-                                            book_asymmetry: None,
-                                            taker_velocity: None,
-                                            liquidation_skew: None,
-                                        },
-                                    };
-                                    self.entry_sent_for_state = Some(TrendState::TrendingLong);
-                                    let _ = self.entry_tx.send(signal);
-                                }
+                            if self.config.use_pullback_exhaustion {
+                                log::info!("EntryDetector: TRENDING LONG - starting pullback tracking...");
+                                self.pullback_tracker.start_trend(TrendDirection::Long);
+                            } else {
+                                log::info!("EntryDetector: TRENDING LONG - checking entry requirements...");
+                                self.send_entry(TrendDirection::Long, 0.8);
                             }
                         }
                         TrendState::TrendingShort => {
-                            if self.current_position == Some(TrendDirection::Short) {
-                                log::info!("EntryDetector: Short position already open, skipping");
-                            } else if self.entry_sent_for_state != Some(TrendState::TrendingShort) {
-                                if self.config.use_pullback_exhaustion {
-                                    log::info!("EntryDetector: TRENDING SHORT - starting pullback tracking...");
-                                    self.pullback_tracker.start_trend(TrendDirection::Short);
-                                } else {
-                                    log::info!("EntryDetector: TRENDING SHORT - sending immediate entry (pullback disabled)");
-                                    let signal = EntrySignal {
-                                        timestamp: Utc::now(),
-                                        direction: TrendDirection::Short,
-                                        confidence: 0.8,
-                                        entry_price: self.current_price,
-                                        signals: CompositeSignal {
-                                            timestamp: Utc::now(),
-                                            cd: None,
-                                            book_asymmetry: None,
-                                            taker_velocity: None,
-                                            liquidation_skew: None,
-                                        },
-                                    };
-                                    self.entry_sent_for_state = Some(TrendState::TrendingShort);
-                                    let _ = self.entry_tx.send(signal);
-                                }
+                            if self.config.use_pullback_exhaustion {
+                                log::info!("EntryDetector: TRENDING SHORT - starting pullback tracking...");
+                                self.pullback_tracker.start_trend(TrendDirection::Short);
+                            } else {
+                                log::info!("EntryDetector: TRENDING SHORT - checking entry requirements...");
+                                self.send_entry(TrendDirection::Short, 0.8);
                             }
                         }
                         TrendState::Neutral => {

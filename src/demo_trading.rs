@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex};
 
-use crate::signals::{TrendDirection, EntrySignal};
+use crate::signals::{TrendDirection, EntrySignal, PriceTick};
 
 #[derive(Debug, Deserialize)]
 struct WalletBalanceResponse {
@@ -716,7 +716,18 @@ pub struct DemoTradingExecutor {
     exit_tx: broadcast::Sender<crate::signals::ExitSignal>,
     state_rx: broadcast::Receiver<crate::signals::StateTransition>,
     position_tx: broadcast::Sender<Option<crate::signals::TrendDirection>>,
+    price_tick_rx: broadcast::Receiver<PriceTick>,
     trades_file: std::sync::Mutex<std::fs::File>,
+    /// Fixed take-profit price set at entry (entry ± stop_loss_pct * 2.5).
+    take_profit_price: Option<f64>,
+    /// Entry time stored locally so we can compute duration even when the API position is stale.
+    position_open_time_ms: Option<i64>,
+    /// Entry direction stored locally for the same reason.
+    position_direction: Option<TrendDirection>,
+    /// Actual filled entry price fetched from the exchange after order placement.
+    position_entry_price: Option<f64>,
+    /// Actual filled size fetched from the exchange after order placement.
+    position_size: Option<f64>,
 }
 
 impl DemoTradingExecutor {
@@ -727,6 +738,7 @@ impl DemoTradingExecutor {
         exit_tx: broadcast::Sender<crate::signals::ExitSignal>,
         state_rx: broadcast::Receiver<crate::signals::StateTransition>,
         position_tx: broadcast::Sender<Option<crate::signals::TrendDirection>>,
+        price_tick_rx: broadcast::Receiver<PriceTick>,
     ) -> Self {
         let trades_file = OpenOptions::new()
             .create(true)
@@ -755,7 +767,13 @@ impl DemoTradingExecutor {
             exit_tx,
             state_rx,
             position_tx,
+            price_tick_rx,
             trades_file: std::sync::Mutex::new(trades_file),
+            take_profit_price: None,
+            position_open_time_ms: None,
+            position_direction: None,
+            position_entry_price: None,
+            position_size: None,
         }
     }
     
@@ -778,7 +796,37 @@ impl DemoTradingExecutor {
         log::info!("TRADE LOG: {} {} @ {:.6}, size={}, notional=${:.2}, pnl=${:.2}", 
             event, dir, price, size, notional, pnl);
     }
-    
+
+    /// Check whether the current price has hit the fixed take-profit level.
+    /// Returns `true` if TP is hit.
+    fn check_take_profit(&self, current_price: f64) -> bool {
+        let tp = match self.take_profit_price {
+            Some(p) => p,
+            None => return false,
+        };
+        let direction = match self.position_direction {
+            Some(d) => d,
+            None => return false,
+        };
+        let hit = match direction {
+            TrendDirection::Long  => current_price >= tp,
+            TrendDirection::Short => current_price <= tp,
+        };
+        if hit {
+            log::info!("TAKE PROFIT HIT: dir={:?} price={:.6} tp={:.6}", direction, current_price, tp);
+        }
+        hit
+    }
+
+    /// Clear all local position tracking state.
+    fn clear_local_position(&mut self) {
+        self.take_profit_price = None;
+        self.position_open_time_ms = None;
+        self.position_direction = None;
+        self.position_entry_price = None;
+        self.position_size = None;
+    }
+
     async fn check_external_position_close(&mut self) {
         let api_position = self.fetch_api_position().await;
         
@@ -795,21 +843,59 @@ impl DemoTradingExecutor {
                     } else { 
                         crate::signals::TrendDirection::Short 
                     };
+                    // Sync local tracking fields too
+                    if self.position_direction.is_none() {
+                        self.position_direction = Some(direction);
+                        self.position_entry_price = Some(pos_clone.entry_price);
+                        self.position_size = Some(pos_clone.size);
+                        self.position_open_time_ms = Some(pos_clone.open_time);
+                    }
                     let _ = self.position_tx.send(Some(direction));
                 }
             }
             Ok(None) => {
                 if local_has_position {
                     log::info!("Position closed externally (likely by SL or manual) - clearing local tracking");
+                    // Fetch the actual exit price from the ticker for a proper log entry
+                    let exit_price = self.client.fetch_ticker_price(&self.config.symbol).await.unwrap_or(0.0);
+                    let open_time_ms = self.position_open_time_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+                    let duration_secs = (Utc::now().timestamp_millis() - open_time_ms) / 1000;
+
+                    if let (Some(dir), Some(entry_price), Some(size)) = (
+                        self.position_direction,
+                        self.position_entry_price,
+                        self.position_size,
+                    ) {
+                        let fees = self.client.fee_rates.lock().await;
+                        let exit_fee = size * exit_price * fees.taker_fee;
+                        drop(fees);
+                        let pnl = if dir == TrendDirection::Long {
+                            (exit_price - entry_price) * size - exit_fee
+                        } else {
+                            (entry_price - exit_price) * size - exit_fee
+                        };
+                        let notional = size * exit_price;
+                        self.log_trade("CLOSE", &dir, exit_price, size, notional, pnl, exit_fee, duration_secs, "stop_loss");
+                        let _ = self.exit_tx.send(crate::signals::ExitSignal {
+                            timestamp: chrono::Utc::now(),
+                            exit_price,
+                            pnl,
+                            reason: crate::signals::ExitReason::HardStop,
+                            duration_secs,
+                        });
+                    } else {
+                        let _ = self.exit_tx.send(crate::signals::ExitSignal {
+                            timestamp: chrono::Utc::now(),
+                            exit_price,
+                            pnl: 0.0,
+                            reason: crate::signals::ExitReason::HardStop,
+                            duration_secs,
+                        });
+                    }
+
                     let _ = self.client.set_live_position(None).await;
                     let _ = self.position_tx.send(None);
-                    let _ = self.exit_tx.send(crate::signals::ExitSignal {
-                        timestamp: chrono::Utc::now(),
-                        exit_price: 0.0,
-                        pnl: 0.0,
-                        reason: crate::signals::ExitReason::HardStop,
-                        duration_secs: 0,
-                    });
+                    self.clear_local_position();
                 }
             }
             Err(e) => {
@@ -857,7 +943,6 @@ impl DemoTradingExecutor {
                                         let entry_price: f64 = pos.get("avgPrice").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
                                         let unrealized_pnl: f64 = pos.get("unrealisedPnl").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
                                         let current_price: f64 = pos.get("markPrice").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(entry_price);
-                                        let break_even: f64 = pos.get("breakEvenPrice").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
                                         
                                         return Ok(Some(LivePosition {
                                             order_id: pos.get("orderId").and_then(|v| v.as_str()).unwrap_or("unknown").to_string(),
@@ -914,6 +999,46 @@ impl DemoTradingExecutor {
                 _ = tokio::time::sleep(position_check_interval) => {
                     self.check_external_position_close().await;
                 }
+
+                // ── Price tick: check fixed take-profit on every book update ─────
+                Ok(tick) = self.price_tick_rx.recv() => {
+                    if self.position_direction.is_none() {
+                        continue;
+                    }
+                    if self.check_take_profit(tick.price) {
+                        if let Some(pos) = self.client.get_live_position().await {
+                            let pos_dir = match pos.side.as_str() {
+                                "Buy" => crate::signals::TrendDirection::Long,
+                                "Sell" => crate::signals::TrendDirection::Short,
+                                _ => crate::signals::TrendDirection::Long,
+                            };
+                            log::info!("Closing position for take profit: {} {} @ entry {:.6}, current {:.6}",
+                                pos.side, pos.size, pos.entry_price, tick.price);
+                            match self.client.close_position_market(&self.config.symbol).await {
+                                Ok((pnl, fee)) => {
+                                    let open_time_ms = self.position_open_time_ms.unwrap_or(pos.open_time);
+                                    let duration_secs = (Utc::now().timestamp_millis() - open_time_ms) / 1000;
+                                    let exit_price = self.client.fetch_ticker_price(&self.config.symbol).await.unwrap_or(tick.price);
+                                    let notional = pos.size * exit_price;
+                                    self.log_trade("CLOSE", &pos_dir, exit_price, pos.size, notional, pnl, fee, duration_secs, "take_profit");
+                                    let _ = self.exit_tx.send(crate::signals::ExitSignal {
+                                        pnl,
+                                        reason: crate::signals::ExitReason::TakeProfit,
+                                        timestamp: chrono::Utc::now(),
+                                        exit_price,
+                                        duration_secs,
+                                    });
+                                    let _ = self.position_tx.send(None);
+                                    self.clear_local_position();
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to close position on take profit: {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Ok(entry_signal) = self.entry_rx.recv() => {
                     let existing_pos = self.client.get_live_position().await;
                     
@@ -935,6 +1060,11 @@ impl DemoTradingExecutor {
                         log::info!("Opposing position ({}), closing first", format!("{:?}", pos_dir));
                         match self.client.close_position_market(&self.config.symbol).await {
                             Ok((pnl, fee)) => {
+                                let open_time_ms = self.position_open_time_ms.unwrap_or(pos.open_time);
+                                let duration_secs = (Utc::now().timestamp_millis() - open_time_ms) / 1000;
+                                let exit_price = self.client.fetch_ticker_price(&self.config.symbol).await.unwrap_or(pos.current_price);
+                                let notional = pos.size * exit_price;
+                                self.log_trade("CLOSE", &pos_dir, exit_price, pos.size, notional, pnl, fee, duration_secs, "reversal");
                                 log::info!("Closed opposing position - PnL: {:.2}", pnl);
                             }
                             Err(e) => {
@@ -942,6 +1072,7 @@ impl DemoTradingExecutor {
                             }
                         }
                         let _ = self.position_tx.send(None);
+                        self.clear_local_position();
                     }
                     
                     log::info!("ENTRY SIGNAL: {:?} @ price {}", entry_signal.direction, entry_signal.entry_price);
@@ -959,9 +1090,6 @@ impl DemoTradingExecutor {
                     let qty = (qty / self.config.qty_step).round() * self.config.qty_step;
                     let qty = qty.max(self.config.min_order_qty);
                     
-                    let actual_notional = qty * entry_signal.entry_price;
-                    log::info!("Position size: {} contracts, notional: ${:.2}", qty, actual_notional);
-                    
                     let order = OrderRequest {
                         symbol: self.config.symbol.clone(),
                         side: side.clone(),
@@ -974,14 +1102,43 @@ impl DemoTradingExecutor {
                         Ok(response) => {
                             log::info!("DEMO ORDER OPENED: {} {} {} @ market", 
                                 side, response.quantity, self.config.symbol);
-                            self.log_trade("OPEN", &entry_signal.direction, entry_signal.entry_price, 
-                                response.quantity, actual_notional, 0.0, 0.0, 0, "demo");
-                            
-                            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-                            if let Some(pos) = self.client.get_live_position().await {
-                                log::info!("Position opened: {} {} @ entry {:.6}, unrealized PnL: {:.4}",
+
+                            // Wait for fill to settle, then fetch actual position from exchange
+                            tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
+                            let open_time_ms = Utc::now().timestamp_millis();
+
+                            let (actual_entry_price, actual_size) = if let Some(pos) = self.client.get_live_position().await {
+                                log::info!("Position confirmed: {} {} @ entry {:.6}, unrealized PnL: {:.4}",
                                     pos.side, pos.size, pos.entry_price, pos.unrealized_pnl);
-                            }
+                                (pos.entry_price, pos.size)
+                            } else {
+                                log::warn!("Position not yet visible in API, using signal price as entry");
+                                (entry_signal.entry_price, qty)
+                            };
+
+                            let actual_notional = actual_size * actual_entry_price;
+                            let fees = self.client.fee_rates.lock().await;
+                            let entry_fee = actual_size * actual_entry_price * fees.taker_fee;
+                            drop(fees);
+
+                            log::info!("Position size: {} contracts, notional: ${:.2}", actual_size, actual_notional);
+                            self.log_trade("OPEN", &entry_signal.direction, actual_entry_price,
+                                actual_size, actual_notional, 0.0, entry_fee, 0, "demo");
+
+                            self.position_direction = Some(entry_signal.direction);
+                            self.position_entry_price = Some(actual_entry_price);
+                            self.position_size = Some(actual_size);
+                            self.position_open_time_ms = Some(open_time_ms);
+
+                            // Fixed take-profit: entry ± (stop_loss_pct * 2.5)  →  1:2.5 R:R
+                            let tp = match entry_signal.direction {
+                                TrendDirection::Long  => actual_entry_price * (1.0 + self.config.take_profit_pct),
+                                TrendDirection::Short => actual_entry_price * (1.0 - self.config.take_profit_pct),
+                            };
+                            self.take_profit_price = Some(tp);
+                            log::info!("Take-profit set at {:.6} ({:.2}% from entry {:.6})",
+                                tp, self.config.take_profit_pct * 100.0, actual_entry_price);
+
                             let _ = self.position_tx.send(Some(entry_signal.direction.clone()));
                         }
                         Err(e) => {
@@ -992,67 +1149,50 @@ impl DemoTradingExecutor {
                 Ok(transition) = self.state_rx.recv() => {
                     let current_price = transition.current_price.unwrap_or(0.0);
                     
-                    let (should_exit, exit_reason) = match self.client.get_live_position().await {
-                        Some(pos) => {
+                    let should_exit = match self.client.get_live_position().await {
+                        Some(ref pos) => {
                             let pos_dir = match pos.side.as_str() {
                                 "Buy" => crate::signals::TrendDirection::Long,
                                 "Sell" => crate::signals::TrendDirection::Short,
                                 _ => continue,
                             };
                             let new_state = transition.to_state;
-                            
-                            let trailing_stop_triggered = pos.unrealized_pnl > 0.0 
-                                && (pos.unrealized_pnl / (pos.size * pos.entry_price)) >= self.config.trailing_stop_pct;
-                            
-                            log::debug!("Position PnL check: unrealized={:.4}, threshold={:.4}, triggered={}",
-                                pos.unrealized_pnl, self.config.trailing_stop_pct, trailing_stop_triggered);
-                            
-                            if trailing_stop_triggered {
-                                (true, crate::signals::ExitReason::TrendReversal)
-                            } else {
-                                let rev = match (pos_dir, new_state) {
-                                    (crate::signals::TrendDirection::Long, crate::signals::TrendState::TrendingShort) => true,
-                                    (crate::signals::TrendDirection::Short, crate::signals::TrendState::TrendingLong) => true,
-                                    _ => false,
-                                };
-                                (rev, crate::signals::ExitReason::TrendReversal)
+                            // Only exit on actual trend reversal, not on neutral
+                            match (pos_dir, new_state) {
+                                (crate::signals::TrendDirection::Long, crate::signals::TrendState::TrendingShort) => true,
+                                (crate::signals::TrendDirection::Short, crate::signals::TrendState::TrendingLong) => true,
+                                _ => false,
                             }
                         }
-                        None => (false, crate::signals::ExitReason::TrendReversal),
+                        None => false,
                     };
 
                     if should_exit {
                         if let Some(pos) = self.client.get_live_position().await {
-                            log::info!("Position before close: {} {} @ entry {:.6}, current {:.6}, unrealized PnL: {:.4}",
-                                pos.side, pos.size, pos.entry_price, pos.current_price, pos.unrealized_pnl);
                             let pos_dir = match pos.side.as_str() {
                                 "Buy" => crate::signals::TrendDirection::Long,
                                 "Sell" => crate::signals::TrendDirection::Short,
                                 _ => crate::signals::TrendDirection::Long,
                             };
-                            let notional = pos.size * pos.current_price;
-                            let reason_str = if pos.unrealized_pnl > 0.0 && (pos.unrealized_pnl / (pos.size * pos.entry_price)) >= self.config.trailing_stop_pct {
-                                "trailing_stop"
-                            } else {
-                                "reversal"
-                            };
-                            
+                            log::info!("Exiting position ({}) on trend REVERSAL {:?} -> {:?}",
+                                pos.side, transition.from_state, transition.to_state);
                             match self.client.close_position_market(&self.config.symbol).await {
                                 Ok((pnl, fee)) => {
-                                    let exit_signal = crate::signals::ExitSignal {
+                                    let open_time_ms = self.position_open_time_ms.unwrap_or(pos.open_time);
+                                    let duration_secs = (Utc::now().timestamp_millis() - open_time_ms) / 1000;
+                                    let exit_price = self.client.fetch_ticker_price(&self.config.symbol).await.unwrap_or(current_price);
+                                    let notional = pos.size * exit_price;
+                                    self.log_trade("CLOSE", &pos_dir, exit_price, pos.size, notional, pnl, fee, duration_secs, "reversal");
+                                    let _ = self.exit_tx.send(crate::signals::ExitSignal {
                                         pnl,
-                                        reason: exit_reason,
+                                        reason: crate::signals::ExitReason::TrendReversal,
                                         timestamp: chrono::Utc::now(),
-                                        exit_price: pos.current_price,
-                                        duration_secs: (chrono::Utc::now().timestamp_millis() - pos.open_time) / 1000,
-                                    };
-                                    let _ = self.exit_tx.send(exit_signal);
-                                    log::info!("POSITION CLOSED - PnL: {:.2}, Fee: {:.4}", pnl, fee);
-                                    
-                                    self.log_trade("CLOSE", &pos_dir, pos.current_price, pos.size, 
-                                        notional, pnl, fee, (chrono::Utc::now().timestamp_millis() - pos.open_time) / 1000, reason_str);
-                                    
+                                        exit_price,
+                                        duration_secs,
+                                    });
+                                    log::info!("POSITION CLOSED (reversal) - PnL: {:.2}, Fee: {:.4}", pnl, fee);
                                     let _ = self.position_tx.send(None);
+                                    self.clear_local_position();
                                 }
                                 Err(e) => {
                                     log::error!("Failed to close position: {}", e);

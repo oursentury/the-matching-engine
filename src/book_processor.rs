@@ -3,12 +3,13 @@ use std::collections::VecDeque;
 use tokio::sync::broadcast;
 
 use crate::config::Config;
-use crate::signals::{BookAsymmetrySignal, BookSnapshot, TrendDirection};
+use crate::signals::{BookAsymmetrySignal, BookSnapshot, PriceTick, TrendDirection};
 
 pub struct BookAsymmetryScanner {
     config: Config,
     book_rx: broadcast::Receiver<BookSnapshot>,
     asymmetry_tx: broadcast::Sender<BookAsymmetrySignal>,
+    price_tick_tx: broadcast::Sender<PriceTick>,
     recent_readings: VecDeque<(chrono::DateTime<Utc>, f64, Option<TrendDirection>)>,
 }
 
@@ -17,11 +18,13 @@ impl BookAsymmetryScanner {
         config: Config,
         book_rx: broadcast::Receiver<BookSnapshot>,
         asymmetry_tx: broadcast::Sender<BookAsymmetrySignal>,
+        price_tick_tx: broadcast::Sender<PriceTick>,
     ) -> Self {
         Self {
             config,
             book_rx,
             asymmetry_tx,
+            price_tick_tx,
             recent_readings: VecDeque::new(),
         }
     }
@@ -31,6 +34,13 @@ impl BookAsymmetryScanner {
         while let Ok(snapshot) = self.book_rx.recv().await {
             if let Some(signal) = self.compute_asymmetry(&snapshot) {
                 log::debug!("Book asymmetry: ratio={:.2}, dir={:?}", signal.ratio, signal.direction);
+                // Emit a price tick for every book update so the trailing stop reacts in real time
+                if let Some(mid) = signal.mid_price {
+                    let _ = self.price_tick_tx.send(PriceTick {
+                        timestamp: signal.timestamp,
+                        price: mid,
+                    });
+                }
                 let _ = self.asymmetry_tx.send(signal);
             }
         }

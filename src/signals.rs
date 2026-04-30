@@ -138,9 +138,17 @@ pub struct ExitSignal {
     pub duration_secs: i64,
 }
 
+/// Lightweight price tick broadcast from the book processor so the trailing stop
+/// can react to every mid-price update without waiting for a state transition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriceTick {
+    pub timestamp: DateTime<Utc>,
+    pub price: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExitReason {
-    StateFlipToNeutral,
-    TrendReversal,
-    HardStop,
+    TrendReversal,  // Exit on opposite trend signal
+    HardStop,       // Exchange-level stop loss hit
+    TakeProfit,     // Fixed take-profit target hit
 }

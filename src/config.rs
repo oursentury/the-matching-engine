@@ -27,7 +27,13 @@ pub struct Config {
     pub use_pullback_exhaustion: bool,
     pub price_trend_window_secs: u64,
     pub min_price_trend_bps: f64,
-    pub trailing_stop_pct: f64,
+    pub take_profit_pct: f64,
+    /// Minimum seconds a trend state must hold before entry is allowed
+    pub min_state_stability_secs: i64,
+    /// Minimum seconds between any two entries (global cooldown)
+    pub min_entry_cooldown_secs: i64,
+    /// Minimum seconds before re-entering the same direction after exit
+    pub min_reentry_cooldown_secs: i64,
 }
 
 impl Default for Config {
@@ -58,7 +64,12 @@ impl Default for Config {
             use_pullback_exhaustion: false,
             price_trend_window_secs: 300,
             min_price_trend_bps: 5.0,
-            trailing_stop_pct: 0.005,
+            // take_profit_pct = stop_loss_pct * 2.5  →  1:2.5 R:R
+            take_profit_pct: 0.005 * 2.5,
+            // Entry restrictions to prevent overtrading
+            min_state_stability_secs: 15,      // State must hold 15s before entry
+            min_entry_cooldown_secs: 30,       // 30s minimum between any entries
+            min_reentry_cooldown_secs: 60,     // 60s before re-entering same direction
         }
     }
 }

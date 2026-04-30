@@ -1,5 +1,0 @@
-timestamp,event,direction,price,size,notional,pnl,fee,duration_secs,reason
-2026-04-18 20:37:11,CLOSE,Long,0.005634,8900,50.14,-0.03,0.0300,2769,reversal
-2026-04-18 20:37:12,OPEN,Short,0.005609,8914,50.00,0.00,0.0000,0,demo
-2026-04-18 20:53:02,CLOSE,Short,0.000000,8914,0.00,0.00,0.0000,949,reversal
-2026-04-18 20:53:02,OPEN,Long,0.005589,8946,50.00,0.00,0.0000,0,demo

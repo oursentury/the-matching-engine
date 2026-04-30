@@ -1,5 +1,6 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use tokio::sync::broadcast;
 use tokio::time::{interval, Duration};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -7,11 +8,64 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use crate::config::Config;
 use crate::signals::{BookSnapshot, LiquidationEvent, TradeEvent};
 
+/// Maintains the live order book state by merging delta updates.
+struct OrderBookState {
+    bids: BTreeMap<u64, f64>,  // price_bits → size (integer keys avoid float comparison issues)
+    asks: BTreeMap<u64, f64>,
+}
+
+impl OrderBookState {
+    fn new() -> Self {
+        Self {
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+        }
+    }
+
+    /// Apply a delta update to the book. If size is 0, remove the level.
+    fn apply(&mut self, levels: &[[String; 2]], is_bids: bool) {
+        let map = if is_bids { &mut self.bids } else { &mut self.asks };
+        for level in levels {
+            let price: f64 = level[0].parse().unwrap_or(0.0);
+            let size: f64 = level[1].parse().unwrap_or(0.0);
+            if price == 0.0 {
+                continue;
+            }
+            let key = price.to_bits();
+            if size == 0.0 {
+                map.remove(&key);
+            } else {
+                map.insert(key, size);
+            }
+        }
+    }
+
+    /// Convert the current book state to a BookSnapshot.
+    fn to_snapshot(&self, timestamp: chrono::DateTime<chrono::Utc>) -> BookSnapshot {
+        use crate::signals::BookLevel;
+        // Bids: highest to lowest (reverse order)
+        let bids: Vec<BookLevel> = self.bids.iter().rev()
+            .map(|(k, &s)| BookLevel { price: f64::from_bits(*k), size: s })
+            .collect();
+        // Asks: lowest to highest (natural order)
+        let asks: Vec<BookLevel> = self.asks.iter()
+            .map(|(k, &s)| BookLevel { price: f64::from_bits(*k), size: s })
+            .collect();
+        BookSnapshot { timestamp, bids, asks }
+    }
+
+    fn clear(&mut self) {
+        self.bids.clear();
+        self.asks.clear();
+    }
+}
+
 pub struct WebSocketManager {
     config: Config,
     trade_tx: broadcast::Sender<TradeEvent>,
     book_tx: broadcast::Sender<BookSnapshot>,
     liquidation_tx: broadcast::Sender<LiquidationEvent>,
+    book_state: std::sync::Mutex<OrderBookState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +157,7 @@ impl WebSocketManager {
             trade_tx,
             book_tx,
             liquidation_tx,
+            book_state: std::sync::Mutex::new(OrderBookState::new()),
         }
     }
 
@@ -203,18 +258,23 @@ impl WebSocketManager {
             }
         } else if text.contains("orderbook") {
             let msg: BybitBookMessage = serde_json::from_str(text)?;
-            let snapshot = BookSnapshot {
-                timestamp: chrono::DateTime::from_timestamp_millis(msg.timestamp)
-                    .unwrap_or_else(|| chrono::Utc::now()),
-                bids: msg.data.bids.iter().map(|b| crate::signals::BookLevel {
-                    price: b[0].parse().unwrap_or(0.0),
-                    size: b[1].parse().unwrap_or(0.0),
-                }).collect(),
-                asks: msg.data.asks.iter().map(|a| crate::signals::BookLevel {
-                    price: a[0].parse().unwrap_or(0.0),
-                    size: a[1].parse().unwrap_or(0.0),
-                }).collect(),
-            };
+            let ts = chrono::DateTime::from_timestamp_millis(msg.timestamp)
+                .unwrap_or_else(|| chrono::Utc::now());
+
+            let mut book = self.book_state.lock().unwrap();
+            
+            // If this is a snapshot, clear the book first
+            if msg.msg_type == "snapshot" {
+                book.clear();
+                log::debug!("Order book snapshot received, cleared state");
+            }
+            
+            // Apply the update (snapshot or delta)
+            book.apply(&msg.data.bids, true);
+            book.apply(&msg.data.asks, false);
+            
+            // Broadcast the full reconstructed book
+            let snapshot = book.to_snapshot(ts);
             let _ = self.book_tx.send(snapshot);
         } else if text.contains("allLiquidation") {
             let msg: BybitLiquidationMessage = serde_json::from_str(text)?;
